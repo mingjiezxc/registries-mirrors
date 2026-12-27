@@ -82,6 +82,10 @@ services:
       # Where the cache lives inside the container.
       RMS_STORAGE_ROOT: /data
       RMS_HTPASSWD: /etc/rms/htpasswd
+      # Management UI (loopback-only by default; see README §8.3).
+      RMS_ADMIN_LISTEN: ${RMS_ADMIN_LISTEN:-127.0.0.1:9101}
+      RMS_ADMIN_USERNAME: ${RMS_ADMIN_USERNAME:-}
+      RMS_ADMIN_PASSWORD: ${RMS_ADMIN_PASSWORD:-}
 
     healthcheck:
       test: ["CMD", "/usr/local/bin/rms", "healthcheck", "--addr", "http://127.0.0.1:5000/v2/"]

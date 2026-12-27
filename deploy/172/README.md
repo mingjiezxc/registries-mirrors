@@ -1,17 +1,20 @@
 # 10.82.64.172:/app/rms —— 公司内网那台（WCN-GDUVA-MYSCAS）
 
-同一份 rms，换一种投递方式：**101 构建 → `docker save` → scp → 远端 `docker load` → 重启**。
+同一份 rms，换一种投递方式（2026-12-25 起）：**101 构建 → push 到 172 自己的私仓
+`10.82.64.172:5000/ops/rms:<tag>` → 172 `docker pull` → 放置配置 → 重启**。
 172 在公司内网，从 101 只能经 SASE 隧道到达，既够不着 `rms.majorc.eu.org`，也不该在那台机器上
-留源码、跑构建 —— 所以这里没有 push/pull，也没有 `build:` 段。
+留源码、跑构建 —— 它只从自己的 registry 拉现成镜像。
 
 ## 现状
 
 | 项 | 值 |
 |---|---|
 | 路径 | `/app/rms`（root 所有；`ops` 不在 docker 组，全程 `sudo -n` 免密提权） |
-| 镜像 | `rms.majorc.eu.org/me/rms:<version>`（和 103 同一份构建，只是 load 而非 pull） |
+| 镜像 | `10.82.64.172:5000/ops/rms:<version>`（101 构建后 push 到 172 私仓，再由 172 pull） |
 | 内容端口 | **5000**（宿主）→ 容器 5000（2026-10-14 由 5003 改来） |
+| 别名端口 | **50000**（宿主）→ 容器 5000（2026-10-21 线上手工加的，保留） |
 | 指标端口 | **9100**（宿主）→ 容器 9100 |
+| 管理端口 | **10.82.64.172:9101**（直接访问，Basic 认证，2026-12-25 启用） |
 | 私仓 | **`ops`** —— `docker push 10.82.64.172:5000/ops/<镜像>`（2026-10-14 起不需要登录） |
 | 鉴权 | **`auth.type: none`**（2026-10-14 起）—— 拉和推都不要密码，见下面「鉴权形态」；代价是任何人都能推/删 `ops` |
 | 代理 namespace | 10 个（docker.io / ghcr.io / gcr.io / quay.io / registry.k8s.io / docker.elastic.co / dhi.io / k8s.gcr.io / mcr.microsoft.com / nvcr.io），**匿名可拉** |
@@ -27,30 +30,34 @@ rms 先接管了 **5003**，2026-10-14 又改成 **5000**（改的理由与读�
 
 ```bash
 # 101（仓库所在机）
-make deploy-172                      # 构建 → docker save → scp → 远端 load → 重启 + 清理
+make deploy-172                      # 构建 → push 到 172 私仓 → 远端 pull → 放配置 → 重启 + 清理
 make deploy-172 RMS_HTPASSWD_PASSWORD=mystore   # 顺带把私仓 htpasswd 重建成只含 admin
 
 # 也可以直接调脚本（`make deploy-172` 只是「构建 + 调它」）
-IMAGE=rms.majorc.eu.org/me/rms:<tag> deploy/172/install.sh
-IMAGE=... deploy/172/install.sh --no-place   # 只 save/scp/load + 重启，不动远端文件
+IMAGE=10.82.64.172:5000/ops/rms:<tag> deploy/172/install.sh
+IMAGE=... deploy/172/install.sh --no-place   # 只 push/pull + 重启，不动远端文件（远端 .env 必须已固定该 IMAGE）
 IMAGE=... deploy/172/install.sh --force      # 什么都没变也强制重建容器
 IMAGE=... deploy/172/install.sh --prune-all  # 额外跑一次 `docker image prune -f`（宿主机全局）
 ```
 
-脚本做的事（顺序）：
+脚本做的事（顺序，2026-12-25 起）：
 
-1. 本机 `docker save` 到 `dist/<tag>.tar`（`dist/` 已 gitignore，留着手工回滚用）；
-2. `scp` 到 `ops@10.82.64.172:/tmp/rms-deploy-*`（`ops` 可写），文件里有一份把 `RMS_IMAGE`
-   改写成实际 tag 的 `.env`；
-3. 远端 `sudo -n bash -s`（整段以 root 跑）：`docker load` → 逐个放置 `compose.yaml` / `.env` /
-   `config/rms.yaml`（内容相同就跳过，不同就 `.bak-<时间戳>` 备份）→ 权限（`data` 归 65532、
-   `htpasswd` `root:65532 0640`）→ `docker compose up -d`；
-4. **放了新文件就 `--force-recreate`**：compose 不会因为挂载文件内容变化而重建容器，不改这一步的话
-   新 `rms.yaml` 在磁盘上、进程里还是旧的；
-5. 等 healthy、`curl 127.0.0.1:5000/v2/`（`auth.type: none` 时 200、htpasswd 时 401 都算起来了）、
-   删掉被替换的旧镜像（本次上线时删掉了本地构建时代的 `rms:dev`），清掉 `/tmp` 暂存目录；
-6. 回到 101 再验一次：匿名 `/v2/`（走 SASE 链路，等于把网络也测了）；给了
-   `RMS_HTPASSWD_PASSWORD` 时再验 `admin` → 200。
+1. 本机 `docker push 10.82.64.172:5000/ops/rms:<tag>`（镜像在本地时；`auth.type: none` 不需要
+   登录，失败自动重试）；
+2. `ssh ops@10.82.64.172 sudo -n docker pull 10.82.64.172:5000/ops/rms:<tag>` —— **先 pull，成功后才
+   动配置**；pull 失败时旧部署保持不变；
+3. 把 `compose.yaml` / `.env` / `config/rms.yaml` 暂存到 `mktemp -d` 创建的
+   `/tmp/rms-deploy.XXXXXX`（`ops` 可写，失败时清理），文件里有一份把 `RMS_IMAGE` 改写成实际 tag 的 `.env`；
+4. 远端 `sudo -n bash -s`（整段以 root 跑）：先用新镜像 `rms config validate` + `docker compose config -q`
+   校验暂存文件，再逐个放置 `compose.yaml` / `.env` / `config/rms.yaml`（内容相同就跳过，不同就
+   `.bak-<时间戳>` 备份）→ 权限（`data` 归 65532、`htpasswd` `root:65532 0640`）→ `docker compose up -d`；
+5. **放了新文件或镜像变了就 `--force-recreate`**：compose 不会因为挂载文件内容变化而重建容器，
+   不改这一步的话新 `rms.yaml` 在磁盘上、进程里还是旧的；
+6. 等 healthy（不健康就退出，保留旧镜像与 `.bak-*`）、`curl 127.0.0.1:5000/v2/`（`auth.type: none`
+   时 200、htpasswd 时 401 都算起来了）、检查管理口（如已映射）、`rms version`，删掉被替换的旧镜像，
+   清掉 `/tmp` 暂存目录；
+7. 回到 101 再验一次：匿名 `/v2/`（走 SASE 链路，等于把网络也测了）；给了
+   `RMS_HTPASSWD_PASSWORD` 时会重建 `config/htpasswd`（`auth.type: none` 下当前不生效）。
 
 ## 鉴权形态（`deploy/172/rms.yaml`，2026-10-14 起：`auth.type: none`）
 
@@ -162,23 +169,44 @@ sudo docker exec rms /usr/local/bin/rms version
 sudo docker logs -f --tail=100 rms
 curl -s http://127.0.0.1:5000/healthz; curl -s http://127.0.0.1:5000/readyz   # readyz 会列出降级的 namespace
 curl -s http://127.0.0.1:5000/v2/_catalog     # auth.type: none 下匿名可读；htpasswd 下要 -u admin:<pw>
+curl -s -o /dev/null -w '%{http_code}\n' http://10.82.64.172:9101/   # 管理口：401 表示需要 Basic 凭据（正常）
 sudo du -sh /app/rms/data/*            # 各 namespace 占用；私仓在 data/ops
 ```
 
-改配置：改仓库里的 `deploy/172/rms.yaml` → `deploy/172/install.sh`（会备份 + 强制重建）。
+改配置：改仓库里的 `deploy/172/rms.yaml` / `.env` / `compose.yaml` → `make deploy-172`（会备份 + 强制重建）。
 只想重启：`sudo docker compose -f /app/rms/compose.yaml restart rms`。
 
 ## 回滚
 
-镜像的历史版本都在 101 的 `dist/`（每次 `deploy-172` 留下一个 tar），远端只留当前这一份：
+镜像的历史版本都留在 172 自己的私仓 `10.82.64.172:5000/ops/rms:<tag>`（每次 `deploy-172` 推一个新 tag），
+远端只留当前这一份：
 
 ```bash
-# 101
-scp dist/<旧tag>.tar ops@10.82.64.172:/tmp/
-ssh ops@10.82.64.172 'sudo docker load -i /tmp/<旧tag>.tar'
-# 172：把 .env 的 RMS_IMAGE 换成旧 tag，再重建
-ssh ops@10.82.64.172 'sudo sed -i "s|^RMS_IMAGE=.*|RMS_IMAGE=<旧tag>|" /app/rms/.env && cd /app/rms && sudo docker compose up -d --force-recreate'
+# 172：把 .env 的 RMS_IMAGE 换成旧 tag，再从私仓拉取并重建
+ssh ops@10.82.64.172 'sudo sed -i "s|^RMS_IMAGE=.*|RMS_IMAGE=10.82.64.172:5000/ops/rms/<旧tag>|" /app/rms/.env && cd /app/rms && sudo docker compose pull && sudo docker compose up -d --force-recreate'
 ```
+
+> 例外：2026-12-25 之前那版 `rms.majorc.eu.org/me/rms:9417526-dirty-20261013T142913Z` 不是从 172 私仓
+> 来的，172 上已清理、私仓里没有它的副本。若要回退到它，先在 101 把它重新 tag 到
+> `10.82.64.172:5000/ops/rms:9417526-dirty-20261013T142913Z` 并 push（101 本地/`dist/` 旧 tar 仍有），
+> 再按上面的命令切回；2026-12-25 改动前的配置备份在 `/app/rms/*.bak-20261225-170909` 与
+> `/app/rms/config/rms.yaml.bak-20261225-170909`。
+
+## 2026-12-25 变更（push/pull 投递 + 启用管理 UI）
+
+- **投递方式**：由 `docker save` → scp → `docker load` 改为 **101 构建 → push
+  `10.82.64.172:5000/ops/rms:<tag>` → 172 `docker pull` → 放置配置 → 重建**。私仓 `ops` 现在真正承载
+  rms 自己的历史版本；`deploy/172/install.sh` 按此顺序执行（先 pull 成功再动配置文件），不再写
+  `dist/*.tar`、也不再 `docker load`。
+- **配置更新**：`/app/rms/.env` 的 `RMS_IMAGE` 指向 `10.82.64.172:5000/ops/rms:<tag>`；`compose.yaml`
+  增加管理口映射 `10.82.64.172:9101:9101` 并补上管理 UI 环境变量；`config/rms.yaml` 增加 `admin` 段。
+  线上原有的 `50000:5000` 别名端口映射保留，未改变。
+- **管理 UI**：172 现网已启用，直接发布在 `10.82.64.172:9101`（Basic 认证；不暴露到公网）；管理员凭据在
+  仓库侧 `deploy/172/.env`（gitignore，0600）。启用要求非回环监听配齐用户名/密码，否则配置校验拒绝启动。
+- **上线读数（2026-12-25）**：容器镜像 `10.82.64.172:5000/ops/rms:1934329-dirty-20261225T090823Z`，
+  `rms version` 一致，`healthy`、`restarts=0`；经 SASE 从 101 访问 `/v2/`、`/healthz`、`/readyz`
+  均 200（`ready`）；私仓 `_catalog` 含 `ops/rms`，`tags/list` 返回该 tag；管理口监听
+  `10.82.64.172:9101`（101 侧可直接访问），无凭据 401、Basic 凭据下 UI 与 `/api/overview` 均 200。
 
 ## 2026-10-14 变更（5003 → 5000、`auth.type: none`）
 
@@ -247,3 +275,42 @@ ssh ops@10.82.64.172 'sudo sed -i "s|^RMS_IMAGE=.*|RMS_IMAGE=<旧tag>|" /app/rms
   （外加几次部署留下的 `.bak-*`）。
 - **遗留**：172 的 `daemon.json` `registry-mirrors` 还指着三个已经没人监听的端口（见上）；
   `ops` 仍是空仓库，还没推过真实镜像。
+
+## 管理 UI（2026-12-25 起启用）
+
+新版 rms 内置管理 UI 与 JSON API（查看/删除按标签、仓库或 namespace，悬空 blob GC）。172 现网已在
+仓库侧启用，只监听容器 9101 并直接发布在 `10.82.64.172:9101`（Basic 认证，不暴露到公网）：
+
+1. 仓库侧 `deploy/172/.env`：
+   ```bash
+   RMS_ADMIN_BIND=10.82.64.172
+   RMS_ADMIN_PORT=9101
+   RMS_ADMIN_LISTEN=0.0.0.0:9101
+   RMS_ADMIN_USERNAME=admin
+   RMS_ADMIN_PASSWORD=<随机强密码，至少 16 位；现网值见本地 deploy/172/.env>
+   ```
+   非回环监听缺凭据时配置校验失败，容器不会启动。
+2. 仓库侧 `deploy/172/compose.yaml` 的 `rms.ports` 把 `10.82.64.172:9101` 映射到容器 9101：
+   ```yaml
+   - "${RMS_ADMIN_BIND:-10.82.64.172}:${RMS_ADMIN_PORT:-9101}:9101"
+   ```
+   只绑定到 172 的指定地址，不要写成 `"9101:9101"`（会绑到所有网卡）或暴露到公网。
+3. 部署后直接访问（无需 SSH 隧道）：
+   ```bash
+   # 浏览器打开 http://10.82.64.172:9101/ ，输入管理员凭据（admin / 见 deploy/172/.env）
+   curl -s -o /dev/null -w '%{http_code}\n' http://10.82.64.172:9101/   # 401
+   ```
+
+`deploy/172/install.sh` 会用仓库侧文件覆盖 `/app/rms/.env` 与 `/app/rms/compose.yaml`，只改 172 上的
+文件会在下次部署被覆盖。要关闭管理口：把 `deploy/172/.env` 的 `RMS_ADMIN_LISTEN` 改回
+`127.0.0.1:9101`（容器内回环，宿主机不可达），或把 `rms.yaml` 的 `admin.enabled` 设为 `false`，再部署。
+
+`auth.type: none` 不影响管理口鉴权。删除 `ops` 私仓内容不可恢复；删除 proxy namespace 只删缓存。
+删除/GC 期间内容请求会短暂排队（等待进行中的请求结束后独占执行），建议低峰操作并先用「GC 预览」（dry-run）。
+
+**整仓定时清理**：`deploy/172/rms.yaml` 的 `cleanup` 段默认开启，进程启动后立即扫描一次，之后每 24h
+清理超过 180 天未被拉取的 proxy 缓存标签，以及 local 私仓 `ops` 中超过 180 天未被拉取、且不在每仓库最新
+10 个之内的标签。清理与手动删除/GC 共用互斥锁和内容读写闸门，只删除标签并回收无引用 blob；管理页顶部与
+`GET /api/cleanup/status` 可查看策略和上次结果。需要关闭时在仓库侧 `rms.yaml` 设置 `cleanup.enabled: false`。
+API 与完整说明见仓库根
+[`README.md`](../../README.md#83-管理界面与手动清理)。

@@ -14,8 +14,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/watsons/rms/internal/admin"
 	"github.com/watsons/rms/internal/auth"
 	"github.com/watsons/rms/internal/config"
+	"github.com/watsons/rms/internal/gate"
 	"github.com/watsons/rms/internal/httpx"
 	"github.com/watsons/rms/internal/namespace"
 	"github.com/watsons/rms/internal/obs"
@@ -23,6 +25,7 @@ import (
 	"github.com/watsons/rms/internal/registryapp"
 	"github.com/watsons/rms/internal/selection"
 	"github.com/watsons/rms/internal/server"
+	"github.com/watsons/rms/internal/tagmeta"
 )
 
 // Build wires every component together and starts the namespace engines.
@@ -106,10 +109,14 @@ func Build(ctx context.Context, cfg *config.Config, log *slog.Logger, telemetry 
 	})
 
 	logAuthPosture(log, cfg)
+	logAdminPosture(log, cfg)
 
 	logStartupSummary(log, cfg, table, authenticator)
 
-	return server.New(cfg, log, table, authenticator, mgr, chooser, telemetry), nil
+	contentGate := gate.New()
+	tagMeta := tagmeta.New(cfg.Storage.Root)
+	adminHandler := admin.New(cfg, table, log, contentGate, tagMeta)
+	return server.New(cfg, log, table, authenticator, mgr, chooser, telemetry, adminHandler, contentGate, tagMeta), nil
 }
 
 // personalNamespaces returns the htpasswd users that can own a namespace.
@@ -212,6 +219,21 @@ func logAuthPosture(log *slog.Logger, cfg *config.Config) {
 	}
 }
 
+// logAdminPosture states whether the management UI is enabled and whether it
+// is protected, because an unauthenticated management UI can delete content.
+func logAdminPosture(log *slog.Logger, cfg *config.Config) {
+	if !cfg.Admin.IsEnabled() {
+		log.Info("management ui disabled")
+		return
+	}
+	if cfg.Admin.Username == "" || cfg.Admin.Password == "" {
+		log.Warn("management ui has no credentials configured; it is reachable without authentication on its loopback listener only",
+			"listen", cfg.Admin.Listen)
+		return
+	}
+	log.Info("management ui enabled", "listen", cfg.Admin.Listen, "username", cfg.Admin.Username)
+}
+
 // logStartupSummary reports what was configured, including the knobs that
 // changed behaviour in this version: whether upstreams are raced, and how the
 // winners' traffic is balanced.
@@ -239,6 +261,12 @@ func logStartupSummary(log *slog.Logger, cfg *config.Config, table *namespace.Ta
 		"selection_balance_window", cfg.Namespaces.Selection.BalanceWindow,
 		"upstream_race", strings.Join(racing, ","),
 		"upstream_ordered", strings.Join(ordered, ","),
+		"cleanup_enabled", cfg.Cleanup.IsEnabled(),
+		"cleanup_interval", cfg.Cleanup.EffectiveInterval().String(),
+		"cleanup_local_days", cfg.Cleanup.Local.EffectiveDays(),
+		"cleanup_local_keep", cfg.Cleanup.Local.EffectiveKeep(config.DefaultCleanupKeepLocal),
+		"cleanup_proxy_days", cfg.Cleanup.Proxy.EffectiveDays(),
+		"cleanup_proxy_keep", cfg.Cleanup.Proxy.EffectiveKeep(config.DefaultCleanupKeepProxy),
 		"storage_root", cfg.Storage.Root,
 		"auth", authMode(a),
 	)

@@ -388,6 +388,8 @@ func cmdConfig(args []string, stdout io.Writer) error {
 		cfg.Namespaces.Selection.Balance, cfg.Namespaces.Selection.BalanceWindow)
 	fmt.Fprintf(stdout, "  auth: %s\n", validateAuthLine(cfg))
 	fmt.Fprintf(stdout, "  pull: %s\n", validatePullLine(cfg))
+	fmt.Fprintf(stdout, "  admin: %s\n", validateAdminLine(cfg))
+	fmt.Fprintf(stdout, "  cleanup: %s\n", validateCleanupLine(cfg))
 	for _, name := range sortedKeys(cfg.Namespaces.Proxy) {
 		mode := "race"
 		if !cfg.RaceEnabledFor(name) {
@@ -397,6 +399,21 @@ func cmdConfig(args []string, stdout io.Writer) error {
 			name, mode, cfg.BalanceFor(name), strings.Join(cfg.Namespaces.Proxy[name].Upstreams, ","))
 	}
 	return nil
+}
+
+// validateCleanupLine reports the effective periodic cleanup policy without
+// printing any policy details that are not already in the configuration file.
+func validateCleanupLine(cfg *config.Config) string {
+	if !cfg.Cleanup.IsEnabled() {
+		return "disabled"
+	}
+	return fmt.Sprintf("enabled every %s: local %d days (keep %d), proxy %d days (keep %d)",
+		cfg.Cleanup.EffectiveInterval(),
+		cfg.Cleanup.Local.EffectiveDays(),
+		cfg.Cleanup.Local.EffectiveKeep(config.DefaultCleanupKeepLocal),
+		cfg.Cleanup.Proxy.EffectiveDays(),
+		cfg.Cleanup.Proxy.EffectiveKeep(config.DefaultCleanupKeepProxy),
+	)
 }
 
 // validateAuthLine states whether pushes are authenticated at all, which is the
@@ -423,6 +440,18 @@ func validatePullLine(cfg *config.Config) string {
 	default:
 		return "anonymous for proxy namespaces; local namespaces require login"
 	}
+}
+
+// validateAdminLine reports whether the management UI is enabled, where it
+// listens and how it is protected. The password is never printed.
+func validateAdminLine(cfg *config.Config) string {
+	if !cfg.Admin.IsEnabled() {
+		return "disabled"
+	}
+	if cfg.Admin.Username != "" && cfg.Admin.Password != "" {
+		return fmt.Sprintf("%s (basic auth user %q)", cfg.Admin.Listen, cfg.Admin.Username)
+	}
+	return fmt.Sprintf("%s (no credentials; loopback only)", cfg.Admin.Listen)
 }
 
 func sortedKeys(m map[string]config.ProxyNamespace) []string {

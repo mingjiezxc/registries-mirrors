@@ -36,6 +36,19 @@ storage:
     age: 168h
     interval: 24h
 
+# 整仓定时清理策略（见 README §5.9）。启动后立即扫描一次，之后每 24h 一次：
+# proxy 缓存删除 180 天未拉取的标签；local 私仓 ops 同样按 180 天清理，但每个
+# 仓库至少保留最新 10 个标签。只删标签并回收无引用 blob，不删空仓库目录。
+cleanup:
+  enabled: true
+  interval: 24h
+  local:
+    days: 180
+    keep: 10
+  proxy:
+    days: 180
+    keep: 0
+
 auth:
   # 2026-10-14：由 htpasswd 改成 none —— 这台机器只在内网,运维要的是「pull 免密」,
   # 而 Basic 方案下 classic dockerd（27.x/28.x，overlay2）做不到「匿名 pull + push 要密码」
@@ -171,3 +184,12 @@ observability:
     listen: "0.0.0.0:9100"
     path: /metrics
   pprof: false
+
+# 管理 UI / JSON API（见 README §8.3）。172 现网已启用，直接发布在
+# 10.82.64.172:9101（Basic 认证；见 deploy/172/.env 与 compose.yaml；不要暴露到公网）。
+# 默认只监听容器内回环；非回环监听必须同时配置 RMS_ADMIN_USERNAME/RMS_ADMIN_PASSWORD。
+admin:
+  enabled: true
+  listen: "${RMS_ADMIN_LISTEN:-127.0.0.1:9101}"
+  username: "${RMS_ADMIN_USERNAME:-}"
+  password: "${RMS_ADMIN_PASSWORD:-}"

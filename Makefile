@@ -35,13 +35,17 @@ RMS_REGISTRY_PASSWORD ?=
 DEPLOY_REMOTE ?= root@192.168.188.103
 DEPLOY_DEST   ?= /opt/stacks/rms
 
-# --- release to 10.82.64.172 (company intranet, no registry involved) --------
+# --- release to 10.82.64.172 (company intranet) ------------------------------
 #
-# That host is only reachable from here through the SASE tunnel, and it cannot
-# pull from rms.majorc.eu.org - so the image travels as `docker save` -> scp ->
-# `docker load` (see deploy/172/install.sh). The company registry:2 stack that
-# used to own 5000-5003 is retired; rms publishes on whatever
-# deploy/172/.env pins in RMS_PORT_PRIMARY (5000 since 2026-10-14).
+# That host is only reachable from here through the SASE tunnel. The image is
+# built here, pushed to the private registry that runs on 172 itself
+# (10.82.64.172:5000/ops/rms:<version>), and then pulled on 172 (see
+# deploy/172/install.sh). 172 does not build and keeps no source. The company
+# registry:2 stack that used to own 5000-5003 is retired; rms publishes on
+# whatever deploy/172/.env pins in RMS_PORT_PRIMARY (5000 since 2026-10-14).
+REGISTRY172       ?= 10.82.64.172:5000
+REPO172           ?= ops/rms
+RELEASE172_IMAGE  ?= $(REGISTRY172)/$(REPO172)
 DEPLOY172_REMOTE ?= ops@10.82.64.172
 DEPLOY172_DEST   ?= /app/rms
 
@@ -220,15 +224,16 @@ update-103: ## Make 103 pull the current image, restart and prune (no build/push
 	$(ROOT)/deploy/103/install.sh --no-place
 
 .PHONY: deploy-172
-deploy-172: ## Build, save, scp to 10.82.64.172, load + reload /app/rms (no registry)
+deploy-172: ## Build, push to 10.82.64.172:5000/ops/rms, then pull + reload /app/rms
 	@# One shell line on purpose: the version is expanded once, so the tag that
-	@# is built is the tag that travels to 172 (a dirty version carries a
-	@# timestamp).
+	@# is built is the tag that is pushed and pinned on the target (a dirty
+	@# version carries a timestamp).
 	@set -e; version='$(VERSION)'; \
-		echo "==> building $(RELEASE_IMAGE):$$version"; \
+		echo "==> building $(RELEASE172_IMAGE):$$version"; \
 		docker build --build-arg VERSION="$$version" --build-arg COMMIT='$(COMMIT)' \
-			-t "$(RELEASE_IMAGE):$$version" .; \
-		REMOTE='$(DEPLOY172_REMOTE)' DEST='$(DEPLOY172_DEST)' IMAGE="$(RELEASE_IMAGE):$$version" \
+			-t "$(RELEASE172_IMAGE):$$version" .; \
+		REMOTE='$(DEPLOY172_REMOTE)' DEST='$(DEPLOY172_DEST)' IMAGE="$(RELEASE172_IMAGE):$$version" \
+		PUSH_RETRIES='$(PUSH_RETRIES)' \
 		RMS_HTPASSWD_USER='$(RMS_HTPASSWD_USER)' RMS_HTPASSWD_PASSWORD='$(RMS_HTPASSWD_PASSWORD)' \
 		$(ROOT)/deploy/172/install.sh
 

@@ -1,10 +1,11 @@
 # rms on 10.82.64.172（公司内网）—— 部署在 /app/rms。
 #
-# 只 load 现成镜像：这台机器不构建、也不从 registry 拉（102/101 那套 push/pull 在这里
-# 不适用 —— 172 从 101 经 SASE 隧道才能到，镜像走 docker save / scp / docker load）。
+# 投递方式（2026-12-25 起）：101 构建 → push 到 172 自己的私仓
+# 10.82.64.172:5000/ops/rms:<tag> → 172 上 docker pull → 放置配置 → 重建容器。
+# 这台机器不构建，也不放源码（101 经 SASE 隧道到 172；172 的 registry 就是它自己）。
 #
 #   # 101（仓库所在机）：
-#   make deploy-172          # 构建 → docker save → scp → 远端 docker load → 重启 + 清理
+#   make deploy-172          # 构建 → push → 远端 pull → 放配置 → 重启 + 清理
 #
 #   # 172（ops 用户，需要 sudo：ops 不在 docker 组，/app/rms 属 root）：
 #   sudo docker compose up -d
@@ -24,18 +25,22 @@
 #      （rms.yaml 的 auth.anonymous_pull_proxy: true），所以它能当 dockerd 的
 #      registry-mirrors 用。
 #
-# 不写 pull_policy：镜像由 docker load 送进来，compose 只用本地已有的那份；写了反而会在
-# 公司网络里去够 rms.majorc.eu.org（够不着，up -d 直接失败）。
+# 不写 pull_policy：install.sh 在重建容器前显式 `docker pull`。172 拉的 registry 就是
+# 它自己，容器停着时 `up` 再强制拉取会死锁（与 103 同理）。
 
 services:
   rms:
-    image: ${RMS_IMAGE:-rms.majorc.eu.org/me/rms:latest}
+    image: ${RMS_IMAGE:-10.82.64.172:5000/ops/rms:latest}
     container_name: rms
     restart: unless-stopped
 
     ports:
       - "${RMS_PORT_PRIMARY:-5000}:5000"
+      # 2026-10-21 线上手工加的 50000 -> 5000 别名端口，保留以免既有客户端中断。
+      - "50000:5000"
       - "${RMS_PORT_METRICS:-9100}:9100"
+      # 管理 UI 直接发布在宿主 10.82.64.172:9101（Basic 认证；不要暴露到公网）。
+      - "${RMS_ADMIN_BIND:-10.82.64.172}:${RMS_ADMIN_PORT:-9101}:9101"
 
     volumes:
       # 每个 namespace 一个缓存根:./data/<namespace>/docker/registry/v2/...
@@ -48,6 +53,10 @@ services:
     environment:
       RMS_STORAGE_ROOT: /data
       RMS_HTPASSWD: /etc/rms/htpasswd
+      # 管理 UI：172 现网已启用，直接发布在 10.82.64.172:9101（Basic 认证，见 README）。
+      RMS_ADMIN_LISTEN: ${RMS_ADMIN_LISTEN:-127.0.0.1:9101}
+      RMS_ADMIN_USERNAME: ${RMS_ADMIN_USERNAME:-}
+      RMS_ADMIN_PASSWORD: ${RMS_ADMIN_PASSWORD:-}
       RMS_EXTERNAL_URL: ${RMS_EXTERNAL_URL:-}
       RMS_HTTP_SECRET: ${RMS_HTTP_SECRET:-}
       # 上游出网代理与例外表。rms.yaml 里的 proxy/no_proxy 读的就是这两个变量;

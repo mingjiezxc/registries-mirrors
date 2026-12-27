@@ -12,11 +12,15 @@ import (
 	"sync"
 	"time"
 
+	"github.com/opencontainers/go-digest"
+
 	"github.com/watsons/rms/internal/auth"
 	"github.com/watsons/rms/internal/config"
+	"github.com/watsons/rms/internal/gate"
 	"github.com/watsons/rms/internal/namespace"
 	"github.com/watsons/rms/internal/registry"
 	"github.com/watsons/rms/internal/selection"
+	"github.com/watsons/rms/internal/tagmeta"
 )
 
 // Observability is the optional metrics/tracing hook. A zero value is fine.
@@ -54,6 +58,9 @@ type Server struct {
 	mgr     *registry.Manager
 	chooser *selection.Chooser
 	obs     Observability
+	admin   http.Handler
+	gate    *gate.Gate
+	tagMeta *tagmeta.Store
 
 	mu sync.Mutex
 	// bound holds the listeners that were successfully bound.
@@ -61,11 +68,11 @@ type Server struct {
 }
 
 // New validates the wiring and builds every namespace engine.
-func New(cfg *config.Config, log *slog.Logger, table *namespace.Table, a *auth.Authenticator, mgr *registry.Manager, chooser *selection.Chooser, obs Observability) *Server {
+func New(cfg *config.Config, log *slog.Logger, table *namespace.Table, a *auth.Authenticator, mgr *registry.Manager, chooser *selection.Chooser, obs Observability, adminHandler http.Handler, contentGate *gate.Gate, tagMeta *tagmeta.Store) *Server {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Server{cfg: cfg, log: log, table: table, auth: a, mgr: mgr, chooser: chooser, obs: obs}
+	return &Server{cfg: cfg, log: log, table: table, auth: a, mgr: mgr, chooser: chooser, obs: obs, admin: adminHandler, gate: contentGate, tagMeta: tagMeta}
 }
 
 // Handler returns the dispatcher for one listener.
@@ -93,6 +100,8 @@ func (s *Server) newDispatcher(listenerNS string) *dispatcher {
 		rec:        s.obs.Recorder,
 		listenerNS: listenerNS,
 		storageFor: s.cfg.NamespaceRoot,
+		gate:       s.gate,
+		tagMeta:    s.tagMeta,
 	}
 	if s.mgr != nil {
 		d.engineFor = s.mgr.Engine
@@ -114,6 +123,13 @@ type dispatcher struct {
 	rec        Recorder
 	listenerNS string
 	storageFor func(string) string
+	// gate is held for the duration of every content request; a destructive
+	// management operation takes its write side so it runs with no registry
+	// request touching the same storage root.
+	gate *gate.Gate
+	// tagMeta records tag push and pull times for the management UI. Nil
+	// disables tracking (used by tests that do not exercise it).
+	tagMeta *tagmeta.Store
 
 	// engineFor returns the registry engine of a namespace, bound to one of its
 	// upstreams (empty means "the namespace's sticky one"). It is the
@@ -136,6 +152,10 @@ func (d *dispatcher) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/readyz":
 		d.serveReadyz(w)
 		return
+	}
+	if d.gate != nil {
+		d.gate.RLock()
+		defer d.gate.RUnlock()
 	}
 	res, err := d.table.Resolve(d.listenerNS, r.URL.Path)
 	if err != nil {
@@ -222,9 +242,13 @@ func (d *dispatcher) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				fmt.Errorf("engine answered %d for %s", rec.status, r.URL.Path))
 		}
 
+		effectiveNS, effectivePath := res.Namespace, res.EnginePath
 		if reselect != nil {
-			d.tryReselect(rec, r, res, *reselect)
+			if ns, enginePath, ok := d.tryReselect(rec, r, res, *reselect); ok {
+				effectiveNS, effectivePath = ns, enginePath
+			}
 		}
+		d.recordTagAccess(r, effectiveNS, res.Mode, effectivePath, rec.status)
 	}
 
 	if d.rec != nil {
@@ -574,19 +598,19 @@ type reselectState struct {
 // ours to replace. The second attempt writes straight to the client, and if it
 // fails too the client sees that real failure. The retry happens at most once:
 // no loop, and no third attempt.
-func (d *dispatcher) tryReselect(rec *statusRecorder, r *http.Request, res namespace.Resolution, st reselectState) {
+func (d *dispatcher) tryReselect(rec *statusRecorder, r *http.Request, res namespace.Resolution, st reselectState) (ns, enginePath string, served bool) {
 	if d.chooser == nil {
-		return
+		return "", "", false
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		return
+		return "", "", false
 	}
 	if rec.status < http.StatusNotFound {
-		return
+		return "", "", false
 	}
 	if rec.wroteHeader {
 		// The failed response is already on the wire.
-		return
+		return "", "", false
 	}
 
 	// Drop the cached decision before asking again, so the retry cannot land on
@@ -615,12 +639,12 @@ func (d *dispatcher) tryReselect(rec *statusRecorder, r *http.Request, res names
 
 	target, enginePath, ok := d.retryTarget(r, st, res.Namespace)
 	if !ok {
-		return
+		return "", "", false
 	}
 
 	engine, found := d.registryEngine(target.Namespace, target.Upstream)
 	if !found {
-		return
+		return "", "", false
 	}
 
 	inner := r.Clone(r.Context())
@@ -637,6 +661,52 @@ func (d *dispatcher) tryReselect(rec *statusRecorder, r *http.Request, res names
 		// and a second writeError would only append to its body.
 		rec.status = retry.status
 		rec.wroteHeader = true
+		return target.Namespace, enginePath, true
+	}
+	return "", "", false
+}
+
+// recordTagAccess records a successful tag push, pull or delete after the final
+// response is known. Only tag manifest operations count: digest manifests,
+// tag lists, blobs and uploads are not tag activity.
+func (d *dispatcher) recordTagAccess(r *http.Request, ns string, mode config.Mode, enginePath string, status int) {
+	if d.tagMeta == nil || ns == "" {
+		return
+	}
+	repo, op := namespace.SplitOperation(enginePath)
+	if repo == "" {
+		return
+	}
+	tag, ok := strings.CutPrefix(op, "/manifests/")
+	if !ok || tag == "" || strings.Contains(tag, "/") {
+		return
+	}
+	// A digest reference names an immutable revision, not a tag.
+	if dgst, err := digest.Parse(tag); err == nil && dgst.Validate() == nil {
+		return
+	}
+
+	success := (status >= 200 && status < 300) || status == http.StatusNotModified
+	if !success {
+		return
+	}
+	now := time.Now().UTC()
+	var err error
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		err = d.tagMeta.RecordPull(ns, repo, tag, "", now)
+	case http.MethodPut:
+		if mode == config.ModeLocal {
+			err = d.tagMeta.RecordPush(ns, repo, tag, "", now)
+		}
+	case http.MethodDelete:
+		// Distribution supports deleting a tag directly through the registry
+		// API. The tag link is gone, so its sidecar must go too.
+		err = d.tagMeta.DeleteTag(ns, repo, tag)
+	}
+	if err != nil {
+		d.log.Warn("record tag access failed",
+			"namespace", ns, "repository", repo, "tag", tag, "method", r.Method, "error", err)
 	}
 }
 

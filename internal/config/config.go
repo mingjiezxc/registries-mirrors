@@ -37,6 +37,20 @@ const (
 	DefaultListen        = "0.0.0.0:5000"
 	DefaultStorageRoot   = "/data"
 	DefaultHTTPSecretEnv = "RMS_HTTP_SECRET"
+	// DefaultAdminListen is loopback-only on purpose: the management UI can
+	// delete cached and private content, so it must not be reachable from the
+	// network unless the operator explicitly opts in (and configures
+	// credentials).
+	DefaultAdminListen = "127.0.0.1:9101"
+
+	// Cleanup defaults. Proxy caches keep no extra tags; local namespaces are
+	// protected by keeping the newest tags of every repository.
+	DefaultCleanupInterval  = 24 * time.Hour
+	DefaultCleanupDays      = 180
+	DefaultCleanupKeepLocal = 10
+	DefaultCleanupKeepProxy = 0
+	MaxCleanupDays          = 36500
+	MaxCleanupKeep          = 100000
 )
 
 // Duration accepts both Go duration strings ("30s", "168h") and bare integers,
@@ -83,10 +97,86 @@ type Config struct {
 	Namespaces    Namespaces    `yaml:"namespaces"`
 	Upstream      Upstream      `yaml:"upstream"`
 	Observability Observability `yaml:"observability"`
+	Admin         Admin         `yaml:"admin"`
+	Cleanup       Cleanup       `yaml:"cleanup"`
 
 	// path is where the file was loaded from, for error messages.
 	path string `yaml:"-"`
 }
+
+// Cleanup configures the periodic whole-repository tag cleanup policy.
+//
+// Cleanup is applied separately to the two namespace categories: proxy caches
+// default to removing tags that have not been pulled for half a year, while
+// local namespaces additionally keep the newest tags of every repository so a
+// project does not lose its recent history.
+type Cleanup struct {
+	// Enabled is tri-state: omitted means true.
+	Enabled *bool `yaml:"enabled"`
+	// Interval is the period between cleanup sweeps.
+	Interval Duration      `yaml:"interval"`
+	Local    CleanupPolicy `yaml:"local"`
+	Proxy    CleanupPolicy `yaml:"proxy"`
+}
+
+// IsEnabled reports whether the periodic cleanup scheduler should run.
+func (c Cleanup) IsEnabled() bool { return c.Enabled == nil || *c.Enabled }
+
+// EffectiveInterval returns the configured sweep interval or the 24h default
+// for programmatically built configs that did not go through setDefaults.
+func (c Cleanup) EffectiveInterval() time.Duration {
+	if d := c.Interval.Std(); d > 0 {
+		return d
+	}
+	return DefaultCleanupInterval
+}
+
+// CleanupPolicy is the retention rule for one namespace category.
+type CleanupPolicy struct {
+	// Days is the inactivity threshold. Nil means the default (180 days).
+	// Pointers distinguish an omitted value from an explicit, invalid zero.
+	Days *int `yaml:"days"`
+	// Keep is the minimum number of newest tags kept per repository. Nil means
+	// the category default (10 for local, 0 for proxy).
+	Keep *int `yaml:"keep"`
+}
+
+// EffectiveDays returns the configured inactivity threshold or the default.
+func (p CleanupPolicy) EffectiveDays() int {
+	if p.Days == nil {
+		return DefaultCleanupDays
+	}
+	return *p.Days
+}
+
+// EffectiveKeep returns the configured per-repository keep count or def.
+func (p CleanupPolicy) EffectiveKeep(def int) int {
+	if p.Keep == nil {
+		return def
+	}
+	return *p.Keep
+}
+
+// Admin configures the management listener and its embedded UI.
+//
+// The listener is separate from the registry listener and from the metrics
+// listener so that management endpoints are never reachable through the port
+// that serves images. It defaults to loopback and is enabled unless switched
+// off; any non-loopback listener requires credentials.
+type Admin struct {
+	// Enabled is tri-state: omitted means true. Use a pointer so a config can
+	// still say "enabled: false" without losing the default.
+	Enabled *bool `yaml:"enabled"`
+	// Listen is the management listener address.
+	Listen string `yaml:"listen"`
+	// Username and Password protect the management UI with HTTP Basic auth.
+	// They must be configured together. Non-loopback listeners require them.
+	Username string `yaml:"username"`
+	Password string `yaml:"password"`
+}
+
+// IsEnabled reports whether the management listener should be started.
+func (a Admin) IsEnabled() bool { return a.Enabled == nil || *a.Enabled }
 
 // Server holds the primary listener and process-level HTTP settings.
 type Server struct {
@@ -435,6 +525,28 @@ func (c *Config) setDefaults() {
 	if c.Observability.Metrics.Path == "" {
 		c.Observability.Metrics.Path = "/metrics"
 	}
+	if c.Admin.Listen == "" {
+		c.Admin.Listen = DefaultAdminListen
+	}
+	if c.Cleanup.Interval == 0 {
+		c.Cleanup.Interval = Duration(DefaultCleanupInterval)
+	}
+	if c.Cleanup.Local.Days == nil {
+		days := DefaultCleanupDays
+		c.Cleanup.Local.Days = &days
+	}
+	if c.Cleanup.Local.Keep == nil {
+		keep := DefaultCleanupKeepLocal
+		c.Cleanup.Local.Keep = &keep
+	}
+	if c.Cleanup.Proxy.Days == nil {
+		days := DefaultCleanupDays
+		c.Cleanup.Proxy.Days = &days
+	}
+	if c.Cleanup.Proxy.Keep == nil {
+		keep := DefaultCleanupKeepProxy
+		c.Cleanup.Proxy.Keep = &keep
+	}
 	if c.Server.GracefulShutdown == 0 {
 		c.Server.GracefulShutdown = Duration(20 * time.Second)
 	}
@@ -573,6 +685,9 @@ func (c *Config) Validate() error {
 		if !IsDomainLike(name) {
 			errs = append(errs, fmt.Errorf("namespaces.proxy[%s]: key must look like a registry host (contain \".\" or \":\", or be \"localhost\")", name))
 		}
+		if !validNamespaceKey(name) {
+			errs = append(errs, fmt.Errorf("namespaces.proxy[%s]: invalid namespace name: must not contain path separators, whitespace or be \".\" / \"..\"", name))
+		}
 		if len(ns.Upstreams) == 0 {
 			errs = append(errs, fmt.Errorf("namespaces.proxy[%s].upstreams: at least one upstream is required", name))
 		}
@@ -606,8 +721,55 @@ func (c *Config) Validate() error {
 		if err := validateListen(c.Observability.Metrics.Listen); err != nil {
 			errs = append(errs, fmt.Errorf("observability.metrics.listen: %w", err))
 		}
-		if c.Observability.Metrics.Listen == c.Server.Listen {
+		if listenersConflict(c.Observability.Metrics.Listen, c.Server.Listen) {
 			errs = append(errs, errors.New("observability.metrics.listen: must differ from server.listen"))
+		}
+	}
+	if c.Admin.IsEnabled() {
+		if err := validateListen(c.Admin.Listen); err != nil {
+			errs = append(errs, fmt.Errorf("admin.listen: %w", err))
+		}
+		if listenersConflict(c.Admin.Listen, c.Server.Listen) {
+			errs = append(errs, errors.New("admin.listen: must differ from server.listen"))
+		}
+		if c.Observability.Metrics.Listen != "" && listenersConflict(c.Admin.Listen, c.Observability.Metrics.Listen) {
+			errs = append(errs, errors.New("admin.listen: must differ from observability.metrics.listen"))
+		}
+
+		hasUser := strings.TrimSpace(c.Admin.Username) != ""
+		hasPass := c.Admin.Password != ""
+		switch {
+		case hasUser != hasPass:
+			errs = append(errs, errors.New("admin.username and admin.password: must be set together"))
+		case !isLoopbackListen(c.Admin.Listen) && !hasUser:
+			errs = append(errs, fmt.Errorf(
+				"admin.listen %q: non-loopback listener requires admin.username and admin.password",
+				c.Admin.Listen))
+		}
+	}
+	if c.Cleanup.Interval.Std() <= 0 {
+		errs = append(errs, fmt.Errorf("cleanup.interval: must be positive, got %s", c.Cleanup.Interval.Std()))
+	}
+	for _, item := range []struct {
+		name   string
+		policy CleanupPolicy
+	}{
+		{"cleanup.local", c.Cleanup.Local},
+		{"cleanup.proxy", c.Cleanup.Proxy},
+	} {
+		if item.policy.Days != nil {
+			days := *item.policy.Days
+			if days < 1 || days > MaxCleanupDays {
+				errs = append(errs, fmt.Errorf("%s.days: must be between 1 and %d, got %d",
+					item.name, MaxCleanupDays, days))
+			}
+		}
+		if item.policy.Keep != nil {
+			keep := *item.policy.Keep
+			if keep < 0 || keep > MaxCleanupKeep {
+				errs = append(errs, fmt.Errorf("%s.keep: must be between 0 and %d, got %d",
+					item.name, MaxCleanupKeep, keep))
+			}
 		}
 	}
 	if c.Observability.Traces.Enabled {
@@ -633,11 +795,79 @@ func validateListen(addr string) error {
 		return fmt.Errorf("invalid address %q: missing port", addr)
 	}
 	if host != "" {
-		if ip := net.ParseIP(host); ip == nil {
-			return fmt.Errorf("invalid address %q: host must be an IP or empty", addr)
+		if !strings.EqualFold(host, "localhost") && net.ParseIP(host) == nil {
+			return fmt.Errorf("invalid address %q: host must be an IP, localhost, or empty", addr)
 		}
 	}
 	return nil
+}
+
+// isLoopbackListen reports whether addr binds only to the loopback interface.
+// An empty host (":9101") binds all interfaces and is therefore not loopback.
+func isLoopbackListen(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil || host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// validNamespaceKey keeps a namespace name a single safe path component.
+// Validator already restricts local names with nsNameRe and proxy names with
+// IsDomainLike; this is the path-safety check those two do not make (a proxy
+// key like "../../tmp.x" is domain-like but escapes storage.root).
+func validNamespaceKey(name string) bool {
+	if name == "" || name == "." || name == ".." {
+		return false
+	}
+	if strings.ContainsAny(name, `/\`) || strings.ContainsAny(name, " \t\r\n\x00") {
+		return false
+	}
+	return true
+}
+
+// listenersConflict reports whether two listen addresses would compete for
+// the same socket. It treats wildcard hosts as overlapping every host on the
+// same port, and localhost as any loopback address, so "0.0.0.0:9101" and
+// "127.0.0.1:9101" are recognised as a conflict even though their strings
+// differ.
+func listenersConflict(a, b string) bool {
+	ah, ap, errA := net.SplitHostPort(a)
+	bh, bp, errB := net.SplitHostPort(b)
+	if errA != nil || errB != nil || ap != bp {
+		return false
+	}
+	return hostsConflict(ah, bh)
+}
+
+func hostsConflict(a, b string) bool {
+	a = strings.ToLower(strings.TrimSpace(a))
+	b = strings.ToLower(strings.TrimSpace(b))
+	if a == b {
+		return true
+	}
+	wildcard := func(host string) bool {
+		return host == "" || host == "0.0.0.0" || host == "::"
+	}
+	if wildcard(a) || wildcard(b) {
+		return true
+	}
+	ipA := net.ParseIP(a)
+	ipB := net.ParseIP(b)
+	if a == "localhost" {
+		return ipB != nil && ipB.IsLoopback()
+	}
+	if b == "localhost" {
+		return ipA != nil && ipA.IsLoopback()
+	}
+	if ipA != nil && ipB != nil {
+		return ipA.Equal(ipB) || (ipA.IsLoopback() && ipB.IsLoopback())
+	}
+	return false
 }
 
 func validateUpstreamURL(raw string) error {

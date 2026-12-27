@@ -216,6 +216,13 @@ func TestValidationErrors(t *testing.T) {
 			wantErr: "must look like a registry host",
 		},
 		{
+			name: "proxy key escapes storage root",
+			mutate: func(c *Config) {
+				c.Namespaces.Proxy["../../tmp.x"] = ProxyNamespace{Upstreams: []string{"https://example.com"}}
+			},
+			wantErr: "invalid namespace name",
+		},
+		{
 			name: "local namespace looks like a domain",
 			mutate: func(c *Config) {
 				c.Namespaces.Local = append(c.Namespaces.Local, "foo.bar")
@@ -274,6 +281,13 @@ func TestValidationErrors(t *testing.T) {
 				c.Observability.Metrics.Listen = c.Server.Listen
 			},
 			wantErr: "must differ",
+		},
+		{
+			name: "metrics listener clashes with the registry via wildcard and loopback",
+			mutate: func(c *Config) {
+				c.Observability.Metrics.Listen = "127.0.0.1:5000"
+			},
+			wantErr: "must differ from server.listen",
 		},
 		{
 			name: "invalid listener address",

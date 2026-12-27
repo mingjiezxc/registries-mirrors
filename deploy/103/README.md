@@ -376,3 +376,51 @@ cd /opt/stacks/rms && docker compose down              # 停掉 rms,让出 15000
 `rms config validate` 仍会打印 `auth:` 与 `pull:` 两行生效策略，现在分别是
 `auth: none: PUSHES ARE UNPROTECTED (auth.type is none)` 与
 `pull: anonymous for every namespace (authentication is off)`。
+
+## 管理 UI（可选，2026-12-23 加入）
+
+新版 rms 内置管理 UI 与 JSON API（查看 namespace/仓库/标签与占用、按标签/仓库/namespace 删除、悬空 blob GC），
+默认只监听**容器内回环** `127.0.0.1:9101`。当前 103 现网已在仓库侧 `deploy/103/.env` 启用，
+只绑定在 LAN 地址 `192.168.188.103:9101`，可从 192.168.188.0/24 直接访问：
+
+```text
+http://192.168.188.103:9101/   （HTTP Basic：admin / 见 deploy/103/.env 的 RMS_ADMIN_PASSWORD）
+```
+
+启用配置（已在仓库侧 101 的 `deploy/103/.env` 中设置，该文件不入库）：
+
+1. **仓库侧（101）** `deploy/103/.env`：
+   ```bash
+   RMS_ADMIN_BIND=192.168.188.103
+   RMS_ADMIN_PORT=9101
+   RMS_ADMIN_LISTEN=0.0.0.0:9101
+   RMS_ADMIN_USERNAME=admin
+   RMS_ADMIN_PASSWORD=<随机强密码，至少 16 位>
+   ```
+   非回环监听没有配置凭据时，配置校验会直接失败，容器不会启动 —— 这是有意的保护。
+   `deploy/103/install.sh` 会用这份 `.env` 覆盖 103 上的 `/opt/stacks/rms/.env`，所以只改 103 上的文件会在
+   下次部署被覆盖。
+2. **仓库侧** `deploy/103/docker-compose.yml` 的 `rms.ports` 映射：
+   ```yaml
+   - "${RMS_ADMIN_BIND:-127.0.0.1}:${RMS_ADMIN_PORT:-9101}:9101"
+   ```
+   宿主机端口只绑定 `RMS_ADMIN_BIND` 指定的 `192.168.188.103`（不要改成 `0.0.0.0` 或 `"9101:9101"`，
+   也不要在路由器/公网发布 9101）；`auth.type: none` 不会保护管理口，管理口只认自己的
+   `RMS_ADMIN_USERNAME` / `RMS_ADMIN_PASSWORD`。compose 文件同样由 `install.sh` 投放，只改 103 上的文件
+   会在下次部署被覆盖，因此要改仓库侧再部署。
+3. 在 101 执行 `make deploy-103` 部署后直接访问：
+   ```bash
+   # 浏览器打开 http://192.168.188.103:9101/ ，输入管理员凭据
+   curl -u admin http://192.168.188.103:9101/api/overview
+   ```
+   也可经 SSH 隧道从 101 访问 103 的 LAN 地址；不要直接把 9101 暴露到公网。
+
+注意：删除 `local`（`me` / `shared`）里的内容不可恢复；删除 `proxy` namespace 只删本地缓存，下次拉取会
+重新回源。删除/GC 期间会等待进行中的内容请求结束并暂停新的内容请求（`/healthz`、`/readyz` 不受影响），
+建议选低峰窗口执行，先用页面上的「GC 预览」（dry-run）查看。
+
+**整仓定时清理**：`deploy/103/rms.yaml` 的 `cleanup` 段默认开启，进程启动后立即扫描一次，之后每 24h
+清理超过 180 天未被拉取的 proxy 缓存标签，以及 local 私仓中超过 180 天未被拉取、且不在每仓库最新 10 个
+之内的标签。清理与手动删除/GC 共用互斥锁和内容读写闸门，只删除标签并回收无引用 blob；管理页顶部与
+`GET /api/cleanup/status` 可查看策略和上次结果。需要关闭时在仓库侧 `rms.yaml` 设置 `cleanup.enabled: false`。
+更完整的 API 与语义见仓库根 [`README.md`](../../README.md#83-管理界面与手动清理)。

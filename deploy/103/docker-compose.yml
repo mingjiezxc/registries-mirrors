@@ -41,12 +41,15 @@ services:
     ports:
       - "${RMS_PORT_PRIMARY:-5000}:5000"
       - "${RMS_PORT_METRICS:-9100}:9100"
+      # 管理 UI / JSON API。默认只绑宿主机回环；103 现网在 .env 里设为
+      # RMS_ADMIN_BIND=192.168.188.103，只暴露在该 LAN 地址上。
+      - "${RMS_ADMIN_BIND:-127.0.0.1}:${RMS_ADMIN_PORT:-9101}:9101"
 
     volumes:
-      # 每个 namespace 一个缓存根:./data/<namespace>/docker/registry/v2/...
+      # 每个 namespace 一个缓存根:${RMS_DATA_DIR}/<namespace>（2026-11-20 迁至 /mnt/disk3/rms-data）/docker/registry/v2/...
       # 旧的 registry:2 缓存就是按 namespace mv 进来的；推送上去的本地
       # namespace（data/me/...）也在同一个根下。
-      - ${RMS_DATA_DIR:-./data}:/data
+      - ${RMS_DATA_DIR:-/mnt/disk3/rms-data}:/data
       # 整目录挂载，不逐文件挂：htpasswd 是「写临时文件再 rename」原子替换的，
       # 文件级 bind mount 会钉住旧 inode，容器永远读到老文件。
       # （2026-10-14 起 rms.yaml 是 `auth.type: none`，这份 htpasswd 只在回滚到 htpasswd 时用。）
@@ -56,6 +59,10 @@ services:
       RMS_STORAGE_ROOT: /data
       # htpasswd 路径。type: none 时不被读取（htpasswdPath 直接返回空），留着供回滚。
       RMS_HTPASSWD: /etc/rms/htpasswd
+      # 管理 UI（可选）：默认只监听容器内回环；启用方法见 README §8.3。
+      RMS_ADMIN_LISTEN: ${RMS_ADMIN_LISTEN:-127.0.0.1:9101}
+      RMS_ADMIN_USERNAME: ${RMS_ADMIN_USERNAME:-}
+      RMS_ADMIN_PASSWORD: ${RMS_ADMIN_PASSWORD:-}
       RMS_EXTERNAL_URL: ${RMS_EXTERNAL_URL:-}
       RMS_HTTP_SECRET: ${RMS_HTTP_SECRET:-}
       # 上游出网代理与例外表。rms.yaml 里的 proxy/no_proxy 读的就是这两个变量；

@@ -41,6 +41,7 @@
 |---|---|---|
 | 客户端 | `:5000` 主端点 | **唯一内容入口**：`/v2/`、`/v2/_catalog`、`/v2/<ns>/<repo>/...`、`/healthz`、`/readyz` |
 | 观测 | `:9100` 指标口 | `/metrics`、`/registry/metrics`、`/debug/pprof/`（需 `observability.pprof`） |
+| 管理（可选） | `:9101` 管理口 | 内嵌管理 UI 与 JSON API（默认仅 `127.0.0.1`；见 [§8.3](#83-管理界面与手动清理)） |
 | 磁盘 | — | 每 namespace 一个目录，distribution 原生布局：`/data/<namespace>/docker/registry/v2/...` |
 
 > **只读本文档就能上手**：请求逻辑见 [§4](#4-请求生命周期)，全部配置键与默认值见 [§5](#5-配置参考)，
@@ -55,8 +56,9 @@
   [并发模型](#48-并发模型)
 - [5. 配置参考](#5-配置参考)：[加载与展开](#51-加载环境变量展开与严格解码) ·
   [server](#52-server) · [storage](#53-storage) · [auth](#54-auth) · [namespaces](#55-namespaces) ·
-  [upstream](#56-upstream) · [observability](#57-observability) ·
-  [校验规则](#58-校验规则清单) · [环境变量](#59-环境变量与-make-变量) · [三份配置](#510-三份配置的关系)
+  [upstream](#56-upstream) · [observability](#57-observability) · [admin](#58-admin) ·
+  [cleanup](#59-cleanup) · [校验规则](#510-校验规则清单) ·
+  [环境变量](#511-环境变量与-make-变量) · [三份配置](#512-三份配置的关系)
 - [6. 客户端接入](#6-客户端接入) · [7. 部署](#7-部署) · [8. 运维](#8-运维) · [9. 开发](#9-开发)
 - [附录 A 设计取舍与冲突汇总](#附录-a-设计取舍与冲突汇总) ·
   [附录 B 变更史与实测记录](#附录-b-变更史与实测记录) · [附录 C 未实现与已知遗留](#附录-c-未实现与已知遗留)
@@ -74,14 +76,15 @@
 | 出网要过代理 / 只走内网镜像 | `upstream.http.proxy` + `no_proxy`，每个 namespace 还可单独覆盖 |
 
 **边界（明确不做）**：Bearer token 服务端、限流/带宽控制、镜像白名单、S3 等对象存储后端、按容量/LRU
-清理、namespace 配额。见[附录 C](#附录-c-未实现与已知遗留)。
+自动清理、namespace 配额（手动查看/删除/GC 由[管理界面](#83-管理界面与手动清理)提供；按天数与每仓库保留数的
+整仓定时清理见 [§5.9](#59-cleanup)）。见[附录 C](#附录-c-未实现与已知遗留)。
 
 ---
 
 ## 2. 快速开始
 
 ```bash
-cp .env.example .env          # 按部署宿主机调整出网代理（见 §3 与 §5.9）
+cp .env.example .env          # 按部署宿主机调整出网代理（见 §3 与 §5.11）
 make htpasswd USER=alice PASS=alicepw
 make prepare                  # 建 ./data 并把权限调成容器用户（65532）可用
 make up                       # docker compose up -d --build
@@ -182,7 +185,8 @@ GET /v2/<path>   （客户端）
 
 ### 4.1 端点与端口
 
-只监听两个端口（`server.listen` 与 `observability.metrics.listen`）：
+默认监听两个端口（`server.listen` 与 `observability.metrics.listen`）；另有一个可关闭的独立管理端口
+（`admin.listen`，默认 `127.0.0.1:9101`，见 [§8.3](#83-管理界面与手动清理)）：
 
 | 端口 | 端点 | 说明 |
 |---|---|---|
@@ -194,6 +198,8 @@ GET /v2/<path>   （客户端）
 | 指标口 | `GET /metrics` | rms 自己的 Prometheus 指标（路径由 `observability.metrics.path` 配置）。 |
 | 指标口 | `GET /registry/metrics` | 内嵌 distribution 引擎自己的指标（与 `/metrics` 同级，路径随之推导）。 |
 | 指标口 | `/debug/pprof/*` | 仅当 `observability.pprof: true`。 |
+| 管理口（可选） | `GET /` | 内嵌管理单页 UI（鉴权见 [§8.3](#83-管理界面与手动清理)）。 |
+| 管理口（可选） | `/api/*` | 管理 JSON API：overview / cleanup/status / repositories / tags / tags/cleanup / delete / gc。 |
 
 `/v2/_catalog` 的语义要准确理解：它列出的是**可写（local）namespace**里的仓库，也就是
 `namespaces.local` + `auth.shared_namespaces` +（启用 `user_namespace` 时的）htpasswd 用户名；在主端点上
@@ -596,7 +602,52 @@ tag 查询会回落本地，缓存仍可用。
 Traces：span 名保持低基数（`GET /v2/docker.io/library/alpine/manifests`），`service.name=rms`。
 日志：JSON 到 stdout（`docker logs`），字段含 `namespace` / `request_id`。
 
-### 5.8 校验规则清单
+### 5.8 admin
+
+独立的管理端口与内嵌单页 UI，用于查看各 namespace / 仓库 / 标签的缓存与占用空间，并按标签、仓库或
+namespace 手动清理，以及执行悬空 blob GC。管理端口与 `:5000` 内容口、`:9100` 指标口完全分开，
+不经过 registry 分发器，也不受 `auth.type` 影响。
+
+| 键 | 类型 | 默认 | 说明与约束 |
+|---|---|---|---|
+| `admin.enabled` | bool | `true` | 设为 `false` 关闭管理监听 |
+| `admin.listen` | string | `127.0.0.1:9101` | 启用时必须是合法 `IP:port` 或 `localhost:port`，且必须不同于 `server.listen`、`observability.metrics.listen` |
+| `admin.username` / `admin.password` | string | `""` | HTTP Basic 管理员凭据；两者必须同时配置或同时为空。回环监听允许无凭据（启动时告警）；**非回环监听必须配置凭据**，否则校验失败 |
+
+管理凭据独立于 `auth.type`：即使 `auth.type: none`，管理端口也不会因此裸露；反过来配置了管理凭据
+也不影响 registry 的拉取/推送鉴权。管理监听绑定失败只记录错误日志，不阻断 `:5000` 启动。
+`rms config validate` 会打印管理端口的监听与鉴权状态（不打印密码）。
+
+### 5.9 cleanup
+
+整仓定时清理策略。默认开启：进程启动后立即执行一次，之后每隔 `interval` 扫描所有配置的 local 与 proxy
+namespace，按仓库和标签时间清理旧标签。只删除标签并回收无引用 blob，不删除空仓库目录；`admin.enabled: false`
+时定时清理仍然运行，手动清理接口也不受影响。策略在启动时读取，修改配置后需要重启生效。
+
+| 键 | 类型 | 默认 | 说明与约束 |
+|---|---|---|---|
+| `cleanup.enabled` | bool | `true` | 是否启用定时整仓清理；显式 `false` 只关闭定时任务 |
+| `cleanup.interval` | duration | `24h` | 两次扫描之间的间隔；省略或 `0` 用默认 `24h`，负数报错 |
+| `cleanup.local.days` | int | `180` | local 标签的最近活动阈值（天），范围 1–36500 |
+| `cleanup.local.keep` | int | `10` | 每个 local 仓库至少保留的最新标签数，范围 0–100000；`0` 表示不额外保留 |
+| `cleanup.proxy.days` | int | `180` | proxy 缓存标签的最近活动阈值（天），范围 1–36500 |
+| `cleanup.proxy.keep` | int | `0` | 每个 proxy 仓库保留的最新标签数，范围 0–100000；默认不额外保留 |
+
+**判定口径**：沿用 §8.3 的 tag 时间规则，`reference_at = max(pushed_at, last_pulled_at)` 早于
+`now - days×24h`，且不在按 `pushed_at` 倒序的最新 `keep` 个标签中才删除。每个仓库独立计算 `keep`；
+只有 tag manifest 的成功 GET/HEAD（2xx/304）刷新拉取时间，按 digest 拉取、`tags/list`、只拉 blob 不计。
+损坏的 tag 元数据会跳过且不占用 `keep` 名额；缺少 sidecar 的旧标签按 tag link mtime 回退推送时间。
+
+**执行语义**：每轮 sweep 与手动清理/GC 共用管理互斥锁，若手动管理操作正在进行则跳过本轮并记录原因；
+逐个 namespace 获取内容读写闸门的排他侧后扫描、删除并按需执行一次 GC（不按仓库重复 GC），单个仓库或
+标签失败不会中断其余清理。删除标签前会在 `<namespace>/.rms/pending-gc` 写入待 GC 标记，GC 成功后才移除；
+若本轮 GC 失败、取消或进程中断，下一轮即使没有新标签可删也会补做一次 GC。日志记录每轮和每个 namespace 的
+删除数、失败数、释放空间与错误；管理页顶部和 `GET /api/cleanup/status` 展示当前策略与上次运行摘要。
+
+> 默认开启且启动后立即执行一次：部署或重启后，超过 180 天的 proxy 缓存标签，以及不在最新 10 个之内的
+> local 过期标签会被清理。需要先观察时可在配置中设置 `cleanup.enabled: false`。
+
+### 5.10 校验规则清单
 
 `rms config validate` 会跑与启动完全相同的校验。被拒绝的情形：
 
@@ -604,8 +655,10 @@ Traces：span 名保持低基数（`GET /v2/docker.io/library/alpine/manifests`�
 |---|---|
 | 解码 | 未知键；多于一个 YAML 文档；Duration 不是 duration 也不是数字 |
 | 环境展开 | `${VAR}` 未设置且无 `:-` 默认值 |
-| `server.listen` / `observability.metrics.listen` | 不是合法 `IP:port` |
+| `server.listen` / `observability.metrics.listen` / `admin.listen` | 不是合法 `IP:port`（或 `localhost:port`） |
 | `observability.metrics.listen` | 与 `server.listen` 相同 |
+| `admin.listen` | 启用时与 `server.listen` 或 `observability.metrics.listen` 相同 |
+| `admin.username` / `admin.password` | 只配置了其中一个；或监听地址非回环而未配置凭据 |
 | `server.external_url` | scheme 不是 http/https、没有 host、或带了 path |
 | `server.http_secret` | 为空（不报错，但会告警并派生出派生值） |
 | `storage.root` | 不是绝对路径 |
@@ -623,6 +676,9 @@ Traces：span 名保持低基数（`GET /v2/docker.io/library/alpine/manifests`�
 | `observability.metrics.path` | 不以 `/` 开头 |
 | `observability.traces.endpoint` | `enabled` 时不是合法 `host:port` |
 | `observability.logs.format` | 不是 `json` / `text` |
+| `cleanup.interval` | 为负数 |
+| `cleanup.local.days` / `cleanup.proxy.days` | 不在 1–36500 |
+| `cleanup.local.keep` / `cleanup.proxy.keep` | 不在 0–100000 |
 
 ```bash
 # auth.htpasswd 默认是容器里的 /etc/rms/htpasswd，在宿主机上跑要指到真实文件
@@ -630,7 +686,7 @@ RMS_HTPASSWD=$PWD/config/htpasswd RMS_STORAGE_ROOT=$PWD/data \
   ./bin/rms config validate --config config/rms.yaml
 ```
 
-### 5.9 环境变量与 Make 变量
+### 5.11 环境变量与 Make 变量
 
 **配置里通过 `${}` 引用的**（也可以在 `.env` 里由 compose 注入）：
 
@@ -642,12 +698,15 @@ RMS_HTPASSWD=$PWD/config/htpasswd RMS_STORAGE_ROOT=$PWD/data \
 | `RMS_HTPASSWD` | `auth.htpasswd` |
 | `RMS_UPSTREAM_PROXY` | `upstream.http.proxy` |
 | `RMS_NO_PROXY` | `upstream.http.no_proxy` |
+| `RMS_ADMIN_LISTEN` | `admin.listen`（默认 `127.0.0.1:9101`；容器内要发布到宿主机需设为 `0.0.0.0:9101` 并配凭据） |
+| `RMS_ADMIN_USERNAME` | `admin.username` |
+| `RMS_ADMIN_PASSWORD` | `admin.password`（用 `.env` 注入随机强密码，勿提交到仓库） |
 
 **compose 使用的**：
 
 | 变量 | 默认 | 用途 |
 |---|---|---|
-| `RMS_IMAGE` | `rms:dev` | 镜像名（103/172 上指向 `rms.majorc.eu.org/me/rms:latest`） |
+| `RMS_IMAGE` | `rms:dev` | 镜像名（103 指向 `rms.majorc.eu.org/me/rms:latest`；172 指向 `10.82.64.172:5000/ops/rms:<version>`） |
 | `RMS_PORT_PRIMARY` | `5000` | 宿主内容端口 |
 | `RMS_PORT_METRICS` | `9100` | 宿主指标端口 |
 | `RMS_DATA_DIR` | `./data` | 宿主缓存目录（挂到 `/data`） |
@@ -656,7 +715,8 @@ RMS_HTPASSWD=$PWD/config/htpasswd RMS_STORAGE_ROOT=$PWD/data \
 | `RMS_VERSION` / `RMS_COMMIT` | `dev` / `none` | 编译期注入 |
 | `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` | — | 构建期与运行期的出网代理 |
 
-**Make 变量**：`REGISTRY`、`REPO`、`RELEASE_IMAGE`、`RMS_REGISTRY_USER` / `RMS_REGISTRY_PASSWORD`、
+**Make 变量**：`REGISTRY`、`REPO`、`RELEASE_IMAGE`、`REGISTRY172`、`REPO172`、`RELEASE172_IMAGE`、
+`RMS_REGISTRY_USER` / `RMS_REGISTRY_PASSWORD`、
 `RMS_HTPASSWD_USER` / `RMS_HTPASSWD_PASSWORD`、`DEPLOY_REMOTE` / `DEPLOY_DEST`、
 `DEPLOY172_REMOTE` / `DEPLOY172_DEST`、`PUSH_RETRIES`、`CONTAINER_UID` / `CONTAINER_GID`、
 `RUNTIME_BASE`、`BUILDER_BASE`、`PROXY`、`VERSION`、`COMMIT`。
@@ -668,7 +728,7 @@ RMS_HTPASSWD=$PWD/config/htpasswd RMS_STORAGE_ROOT=$PWD/data \
 
 > `scripts/env.sh` 里的 `RMS_ROOT`、`RMS_PID` 属沙箱/验收脚本专用，不是运行配置。
 
-### 5.10 三份配置的关系
+### 5.12 三份配置的关系
 
 | 文件 | 定位 | 差异 |
 |---|---|---|
@@ -905,8 +965,10 @@ make up           # docker compose up -d --build
 
 ### 7.3 发布与两台机器的部署
 
-两台机器都不放源码、都不在本地构建，但投递方式不同：103 能拉到 `rms.majorc.eu.org`，走 push/pull；
-172（公司内网，只能从 101 经 SASE 到）走 `docker save` → scp → `docker load`。
+两台机器都不放源码、都不在本地构建，都走 registry push/pull：103 能拉到 `rms.majorc.eu.org`；
+172（公司内网，只能从 101 经 SASE 到）的镜像先 push 到它自己的私仓
+`10.82.64.172:5000/ops/rms:<version>`，再由 172 `docker pull`（2026-12-25 起，不再走
+`docker save` → scp → `docker load`）。
 
 | 命令（在 101 / 本仓库执行） | 作用 |
 |---|---|
@@ -914,7 +976,7 @@ make up           # docker compose up -d --build
 | `make push` | 构建并 push `rms.majorc.eu.org/me/rms:<version>` 与 `:latest`（脏树的 version 带 UTC 时间戳，每个 tag 都是一次可回滚的发布） |
 | `make deploy-103` | `push` + 放 compose/.env/rms.yaml（带备份）+ 103 `docker compose pull` + 重启 + 清旧镜像 |
 | `make update-103` | 只做 103 侧：拉取 → 重启 → 清旧镜像 |
-| `make deploy-172` | 构建 → `docker save` → scp 到 `ops@10.82.64.172` → `docker load` + 重建 + 清旧镜像 |
+| `make deploy-172` | 构建 → push `10.82.64.172:5000/ops/rms:<version>` → 172 `docker pull` → 放 compose/.env/rms.yaml（带备份）+ 重建 + 清旧镜像 |
 
 - **103**：`/opt/stacks/rms` 只有 `docker-compose.yml` / `.env` / `config/` / `data/`。镜像名里的 `me` 是
   rms 的本地 namespace（`auth.shared_namespaces`）。**2026-10-14 起 103 是 `auth.type: none`**，所以 push 与
@@ -924,11 +986,13 @@ make up           # docker compose up -d --build
   `make push` 自带重试：唯一的大层（约 9 MiB 的二进制）经 nginx 容器缓冲时偶尔会超过 registry 客户端 60s 的
   响应头超时，而 blob 通常已在服务端落盘，重试会看到 `Layer already exists` 后立刻完成。
   细节、代价、回滚与实测读数见 [`deploy/103/README.md`](deploy/103/README.md)。
-- **172**：`/app/rms`，内容端口 **5000**、指标 **9100**，一个可写私仓 **`ops`**
+- **172**：`/app/rms`，内容端口 **5000**（另有 2026-10-21 线上保留的 `50000` 别名端口）、指标 **9100**、
+  管理口 **10.82.64.172:9101**（直接访问，Basic 认证），一个可写私仓 **`ops`**
   （`10.82.64.172:5000/ops/<镜像>`），10 个匿名可拉的 proxy namespace。2026-10-14 起同样 `auth.type: none`：
-  拉和推都不再要密码，代价是任何能连到 `:5000` 的人都能推/删 `ops`、匿名读 `_catalog`。
-  两边的 `deploy/*/install.sh` 在放置的文件真的变了时会 `docker compose up -d --force-recreate` ——
-  compose 不会因为挂载文件内容变化而重建容器。
+  拉和推都不再要密码，代价是任何能连到 `:5000` 的人都能推/删 `ops`、匿名读 `_catalog`。172 自己的镜像
+  以 `10.82.64.172:5000/ops/rms:<version>` 形式留在私仓里，回滚时直接 pull 旧 tag。
+  两边的 `deploy/*/install.sh` 在放置的文件真的变了（172 还会在镜像 tag / image ID 变化）时会
+  `docker compose up -d --force-recreate` —— compose 不会因为挂载文件内容变化而重建容器。
   细节、客户端要求（`insecure-registries`）与实测读数见 [`deploy/172/README.md`](deploy/172/README.md)。
 
 ### 7.4 生产建议
@@ -971,6 +1035,9 @@ curl -s localhost:5000/healthz
 curl -s localhost:5000/readyz          # 503 时列出降级 namespace
 docker compose exec rms wget -qO- localhost:9100/metrics 2>/dev/null || curl -s localhost:9100/metrics
 docker exec rms /usr/local/bin/rms version   # 镜像里编译进去的 version/commit
+
+# 管理 API（默认 127.0.0.1:9101；配置了管理员凭据时加 -u admin 让其提示密码）
+curl -s http://127.0.0.1:9101/api/overview
 ```
 
 CLI 全貌：`rms serve --config`、`rms healthcheck --addr --timeout`、
@@ -991,6 +1058,81 @@ CLI 全貌：`rms serve --config`、`rms healthcheck --addr --timeout`、
 | 上传 `Location` 是 http | 外层终止了 TLS 但没设 `external_url` | 设 `RMS_EXTERNAL_URL=https://...` |
 | 改了 htpasswd 但不生效 | 逐文件挂载钉住了 inode | 挂**目录**，然后 `docker kill -s HUP rms` |
 | `rms_namespace_up=0` 且缓存还能拉 | 上游全不可达后的 cache-only 降级 | 属预期行为；恢复上游后自动回到正常代理 |
+
+### 8.3 管理界面与手动清理
+
+管理 UI 是编译进 rms 二进制的单页应用（无外部 CDN/依赖），与 JSON API 一起挂在独立管理端口
+`admin.listen`（默认 `127.0.0.1:9101`）；可用 `admin.enabled: false` 关闭。它不会出现在 `:5000`
+的 registry 路由里，也不受 `auth.type: none` 影响。
+
+**启动与访问**：
+
+- 本机直接运行（`make run` 或宿主机二进制）：默认打开 `http://127.0.0.1:9101/` 即可；回环无凭据时启动
+  日志会告警。
+- 配置了 `admin.username` / `admin.password` 时，页面与所有 `/api/*` 都要求 HTTP Basic（浏览器会弹框）；
+  失败返回 `401` + `WWW-Authenticate: Basic realm="rms-admin"`。
+- 无凭据回环监听会校验请求 `Host` 必须是回环地址且端口匹配，并拒绝 `Origin` 与 `Host` 不一致的请求，
+  防止 DNS rebinding 页面借用浏览器访问本机管理口；配置了凭据时同样拒绝跨源 `Origin`。
+- 非回环监听（如 `0.0.0.0:9101`）必须同时配置凭据，否则 `config validate` 与启动都会拒绝。Basic 凭据
+  在明文 HTTP 中只做 base64 编码；**不要把管理端口暴露到公网**，内网直连请确认访问范围。
+- Docker 部署：容器内默认只监听回环；要发布到宿主机，须在**仓库侧** `deploy/<host>/.env` 设置
+  `RMS_ADMIN_LISTEN=0.0.0.0:9101`、`RMS_ADMIN_USERNAME`、`RMS_ADMIN_PASSWORD`，并在 `deploy/<host>/` 的
+  compose 中增加映射，再执行 `make deploy-103` / `make deploy-172`（`install.sh` 会用仓库侧文件覆盖现网
+  `.env` 与 compose，只改现网文件会在下次部署被覆盖）。**现网状态**：103 绑定 LAN 地址
+  `192.168.188.103:9101`；172 直接绑定 `10.82.64.172:9101`（Basic 认证，可直接访问
+  `http://10.82.64.172:9101/`）。不要在公网暴露管理口；写 `"9101:9101"` 会绑到所有网卡。
+
+**页面能力**：
+
+- 总览：各 namespace 的模式（`proxy` 缓存 / `local` 私仓）、仓库数与占用空间；
+- 自动清理策略：页面顶部展示当前生效的定时整仓清理策略、上次运行时间与删除/释放统计；
+- 下钻：展开 namespace 查看仓库列表，展开仓库查看标签、推送时间与最后拉取时间；
+- 清理旧标签：仓库工具栏「删除仓库」右侧可填写「清理 N 天前未被拉取的标签，至少保留最新 M 个」
+  （默认 30 天 / 10 个）并预览、确认；只删除同时早于截止时间且不在最新 M 个之内的标签，删除后执行一次 GC；
+- 删除：按标签、仓库或整个 namespace 清空内容。每次删除都有确认对话框；清空 namespace 需要输入
+  namespace 名称确认，并说明后果（proxy 缓存下次拉取会重新回源；local 私仓内容永久丢失）；
+- 垃圾回收：可按 namespace 或全部执行「GC 预览」（dry-run，不删除）与「GC 清理」。删除标签/仓库后
+  会自动对该 namespace 执行一次 GC；也可以手动重复执行，幂等。
+
+**JSON API**（均返回 JSON；变更请求必须 `Content-Type: application/json`，否则 `415`）：
+
+| 方法与路径 | 作用 |
+|---|---|
+| `GET /api/overview` | `{namespaces:[{name,mode,bytes,repositories}], total_bytes}` |
+| `GET /api/cleanup/status` | 定时整仓清理的只读状态：`{enabled, interval, local:{days,keep}, proxy:{days,keep}, last_run}`；`last_run` 为 `null`（尚未运行）或包含起止时间、`skipped_reason`、`canceled`、删除/失败/错误计数、释放统计及逐 namespace 摘要（含 `error` / `gc_error`） |
+| `GET /api/repositories?namespace=<ns>` | 该 namespace 存储的仓库列表 |
+| `GET /api/tags?namespace=<ns>&repo=<repo>` | `{namespace, repository, tags, tag_details}`；`tags` 为兼容的标签名列表，`tag_details` 每项为 `{tag, pushed_at, last_pulled_at}`，时间 RFC3339 UTC，未知/从未拉取为 `null` |
+| `POST /api/tags/cleanup` | body：`{namespace, repository, days, keep, dry_run, confirm}`；`days` 为 1–36500，`keep` 为 0–100000；响应始终包含 `candidates` / `deleted` / `failed` 数组（空时为 `[]`）；`dry_run:true` 返回 `candidates`（含 `reference_at`），`dry_run:false` 需 `confirm:true`，实际执行返回 `deleted`、`failed`（逐标签）、`freed_bytes`，有删除时含 `gc`；失败项不阻断其余标签，只要删除了标签就对该 namespace 执行一次 GC |
+| `POST /api/delete` | body：`{scope:"tag"\|"repository"\|"namespace", namespace, repository?, tag?, confirm:true, confirm_namespace?}`；`scope=namespace` 时 `confirm_namespace` 必须等于 namespace 名 |
+| `POST /api/gc` | body：`{namespace?:"", dry_run:false}`；省略 namespace 表示全部；返回每个 namespace 的 `before_bytes` / `after_bytes` / `freed_bytes` / `dry_run` / `error` |
+
+错误统一为 `{"error":{"code":"...","message":"..."}}`，状态码区分 400（参数/路径非法）、401（鉴权）、
+403（Host/Origin 被拒绝）、404（未知 namespace/仓库/标签）、405（方法不允许）、409（另一项清理/GC 正在进行）、
+415（非 JSON 请求）、500（磁盘/内部错误）、503（等待内容闸门时请求已取消，操作未开始）。GC 失败或清理时
+个别标签删除失败不改变 HTTP 状态：在 200 响应的 `gc.error` / `failed` 中报告。
+
+**GC 语义与注意点**：
+
+- **Tag 时间与清理口径**：dispatcher 在成功响应后记录 tag 活动：local 的 `PUT /v2/<repo>/manifests/<tag>`
+  记为推送时间（指向新 digest 时清空旧的最后拉取时间）；按 tag 直接 `DELETE` 也会移除其时间元数据；任一
+  namespace 成功的 `GET`/`HEAD` tag manifest
+  （2xx/304）记为最后拉取时间。proxy 缓存中 tag 的 digest 首次出现或变化时，该次拉取也更新「推送时间」
+  （实际含义为缓存写入/更新时间）；按 digest 拉 manifest、`tags/list`、只拉 blob 不计。清理判定使用
+  `reference_at = max(pushed_at, last_pulled_at)`，早于 `now - days×24h` 且不在按 `pushed_at` 倒序的最新
+  `keep` 个 tag 中才删除；`keep=0` 允许全部清理，`latest` 不特殊保护。升级前已有的 tag 没有 sidecar 时，
+  推送时间回退为 distribution tag link 的 mtime，最后拉取时间为未知；元数据损坏的 tag 会跳过清理。
+- 时间元数据保存在 `<storage.root>/<namespace>/.rms/tagmeta/<repo>/<tag>.json`（不在 distribution v2 布局内，
+  不参与 GC；会略计入 namespace 占用），仅本机单进程有效；升级前无法恢复历史拉取时间。
+- 删除标签使用 distribution 原生 `TagService.Untag`，删除仓库删掉该仓库自己的 `_manifests` / `_layers` /
+  `_uploads`（保留可能存在的前缀嵌套仓库，如删 `foo/bar` 不会误删 `foo/bar/sub`），随后都调用 distribution
+  的 `MarkAndSweep`（`RemoveUntagged: true`）回收不再被引用的 manifest/blob；仍被其他标签或镜像引用的 blob 会保留。
+- 清空 namespace 会删除该 namespace 的 `repositories` 与 `blobs` 数据并重建空目录；namespace 配置仍保留。
+- 删除/GC 会在管理端口内串行执行（并发变更返回 `409 BUSY`）。执行时通过共享读写闸门等待进行中的 `/v2/`
+  内容请求结束，并在操作期间阻塞新的内容请求（`/healthz`、`/readyz` 不受影响），因此 GC 不会与进行中的
+  推送/拉取并发写同一存储根；代价是操作期间拉取/推送会短暂排队，建议仍选低峰窗口执行，dry-run 可先预览。
+- 定时整仓清理（§5.9）与手动删除/GC 共用同一管理互斥锁和内容读写闸门；它只按时间清理旧标签并执行 GC，
+  同样不删除上游镜像，也不提供按容量/LRU 自动清理或 namespace 配额。
+- 这些操作只改本地磁盘：proxy namespace 只删缓存；不删除上游镜像，也不提供自动 LRU/容量配额。
 
 ---
 
@@ -1033,6 +1175,9 @@ internal/auth/       htpasswd 校验 + 按 namespace 的推送 ACL
 internal/server/     监听装配、dispatcher（含选仓接线）、catalog、健康端点
 internal/selection/  无限定请求的并发探测与选仓（缓存、失效、重选）
 internal/storage/    distribution 磁盘布局的只读查询（catalog、缓存命中判定）
+internal/tagmeta/    每个 tag 的推送/最后拉取时间 sidecar 元数据（管理 UI 与清理使用）
+internal/admin/      管理端口：内嵌单页 UI、JSON API、按标签/仓库/namespace 删除与 GC、整仓定时清理调度
+internal/gate/       内容请求与管理清理之间的读写闸门（清理时暂停内容流量）
 internal/obs/        日志、Prometheus 指标、OTLP traces
 internal/httpx/      出网 transport（代理、超时、CA）
 test/distbehavior/   用测试固定住依赖的 distribution 上游行为
@@ -1041,17 +1186,18 @@ test/e2e/            真实客户端端到端
 
 ### 9.3 测试与覆盖率
 
-`make cover` 实测（2026-10-15）：
+`make cover` 实测（2026-12-25）：
 
 | 包 | 覆盖率 | 包 | 覆盖率 |
 |---|---|---|---|
 | `registryapp` | 100.0% | `namespace` | 79.6% |
-| `upstream` | 93.9% | `app` | 67.5% |
-| `auth` | 93.0% | `server` | 51.6% |
+| `upstream` | 93.9% | `app` | 70.5% |
+| `auth` | 93.0% | `server` | 70.1% |
 | `selection` | 89.8% | `registry` | 39.3% |
-| `config` | 87.2% | 合计 | 68.6% |
-| `obs` | 84.7% | `cmd/rms`、`httpx` | 无单测 |
-| `storage` | 82.5% | | |
+| `config` | 86.2% | `admin` | 84.8% |
+| `gate` | 81.8% | `cmd/rms`、`httpx` | 无单测 |
+| `obs` | 84.7% | 合计 | 73.9% |
+| `storage` | 82.5% | `tagmeta` | 81.9% |
 
 dispatcher 的请求路径与引擎生命周期主要由 `test/e2e` 覆盖（它们需要活着的引擎与上游）。
 改了代码请重跑 `make cover` 更新本表。
@@ -1201,7 +1347,9 @@ level=info msg="Attempting next endpoint for pull after error:
 ## 附录 C 未实现与已知遗留
 
 **未实现（按需再加）**：Bearer token 服务端、限流/带宽控制、镜像白名单/黑名单、S3 等对象存储后端、
-LRU/按容量清理、单 namespace 级配额。
+LRU/按容量**自动**清理、单 namespace 级配额。手动按标签/仓库/namespace 删除与悬空 blob GC 由
+[管理界面与手动清理](#83-管理界面与手动清理)提供；按未拉取天数与每仓库保留数的整仓**定时**清理由
+[§5.9 cleanup](#59-cleanup)提供。
 
 **已知遗留**：
 

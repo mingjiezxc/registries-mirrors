@@ -34,6 +34,21 @@ storage:
     age: 168h
     interval: 24h
 
+# Whole-repository tag cleanup policy (see README §5.9). The scheduler runs one
+# sweep immediately after startup and then once per interval. Local namespaces
+# keep the newest tags of every repository; proxy caches keep none by default.
+# Set enabled: false to disable only the periodic cleanup (manual cleanup still
+# works).
+cleanup:
+  enabled: true
+  interval: 24h
+  local:
+    days: 180
+    keep: 10
+  proxy:
+    days: 180
+    keep: 0
+
 auth:
   type: htpasswd
   htpasswd: "${RMS_HTPASSWD:-/etc/rms/htpasswd}"
@@ -167,3 +182,14 @@ observability:
     listen: "0.0.0.0:9100"
     path: /metrics
   pprof: false
+
+# Management UI and JSON API (see README §8.3). It listens separately from the
+# registry (:5000) and metrics (:9100) ports.
+admin:
+  # Set false to disable the management listener entirely.
+  enabled: true
+  # Loopback by default. Any non-loopback address requires both username and
+  # password; config validation refuses to start otherwise.
+  listen: "${RMS_ADMIN_LISTEN:-127.0.0.1:9101}"
+  username: "${RMS_ADMIN_USERNAME:-}"
+  password: "${RMS_ADMIN_PASSWORD:-}"

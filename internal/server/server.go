@@ -83,6 +83,28 @@ func (s *Server) Listen() error {
 		}
 	}
 
+	// The management listener is best-effort: a port conflict or bind error
+	// must not make the registry listener fail to start. The error is logged
+	// loudly and the UI is simply unavailable until the operator fixes it.
+	if s.admin != nil && s.cfg.Admin.IsEnabled() && s.cfg.Admin.Listen != "" {
+		aaddr := s.cfg.Admin.Listen
+		aln, err := net.Listen("tcp", aaddr)
+		if err != nil {
+			s.log.Error("admin listener unavailable; management UI disabled", "addr", aaddr, "error", err)
+		} else {
+			s.bound = append(s.bound, bound{
+				ln:    aln,
+				label: adminLabel,
+				srv: &http.Server{
+					Handler:           s.admin,
+					ReadHeaderTimeout: 10 * time.Second,
+					IdleTimeout:       time.Minute,
+				},
+			})
+			s.log.Info("listening", "addr", aln.Addr().String(), "purpose", "admin")
+		}
+	}
+
 	if len(s.bound) == 0 {
 		if len(errs) > 0 {
 			return errors.Join(errs...)
@@ -94,6 +116,9 @@ func (s *Server) Listen() error {
 
 // metricsLabel names the metrics socket.
 const metricsLabel = "<metrics>"
+
+// adminLabel names the management socket.
+const adminLabel = "<admin>"
 
 // metricsHandler builds the dedicated metrics/pprof listener handler.
 //
@@ -141,6 +166,35 @@ func (s *Server) Serve(ctx context.Context) error {
 		return ErrNoListeners
 	}
 
+	// The periodic cleanup policy is independent of the admin listener: run it
+	// whenever the management service supports it, even if admin.enabled is
+	// false. A derived context lets Serve stop the scheduler before returning.
+	schedCtx, cancelSched := context.WithCancel(ctx)
+	var schedDone <-chan struct{}
+	if runner, ok := s.admin.(interface{ StartRetention(context.Context) }); ok && s.cfg.Cleanup.IsEnabled() {
+		done := make(chan struct{})
+		schedDone = done
+		go func() {
+			defer close(done)
+			runner.StartRetention(schedCtx)
+		}()
+	}
+	// The content gate's write lock is not interruptible while waiting, so do
+	// not wait indefinitely for a scheduler blocked behind a long request.
+	// Shutdown proceeds with its own graceful timeout; the scheduler is only
+	// waited on until that same deadline.
+	waitScheduler := func(shutdownCtx context.Context) {
+		if schedDone == nil {
+			return
+		}
+		select {
+		case <-schedDone:
+		case <-shutdownCtx.Done():
+			s.log.Warn("cleanup scheduler did not stop before shutdown deadline")
+		}
+	}
+	defer cancelSched()
+
 	errCh := make(chan error, len(bs))
 	for _, b := range bs {
 		go func(b bound) {
@@ -155,15 +209,20 @@ func (s *Server) Serve(ctx context.Context) error {
 
 	select {
 	case <-ctx.Done():
+		cancelSched()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), s.cfg.Server.GracefulShutdown.Std())
 		defer cancel()
-		return s.Shutdown(shutdownCtx)
+		shutdownErr := s.Shutdown(shutdownCtx)
+		waitScheduler(shutdownCtx)
+		return shutdownErr
 	case err := <-errCh:
+		cancelSched()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), s.cfg.Server.GracefulShutdown.Std())
+		defer cancel()
 		if err != nil {
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), s.cfg.Server.GracefulShutdown.Std())
-			defer cancel()
 			_ = s.Shutdown(shutdownCtx)
 		}
+		waitScheduler(shutdownCtx)
 		return err
 	}
 }

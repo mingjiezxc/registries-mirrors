@@ -35,6 +35,19 @@ storage:
     age: 168h
     interval: 24h
 
+# 整仓定时清理策略（见 README §5.9）。启动后立即扫描一次，之后每 24h 一次：
+# proxy 缓存删除 180 天未拉取的标签；local 私仓同样按 180 天清理，但每个仓库
+# 至少保留最新 10 个标签。只删标签并回收无引用 blob，不删空仓库目录。
+cleanup:
+  enabled: true
+  interval: 24h
+  local:
+    days: 180
+    keep: 10
+  proxy:
+    days: 180
+    keep: 0
+
 auth:
   # 2026-10-14:由 htpasswd 改成 none —— **拉和推都不再要密码**(与 172 同一天、同因)。
   #
@@ -202,3 +215,14 @@ observability:
     listen: "0.0.0.0:9100"
     path: /metrics
   pprof: false
+
+# 管理 UI / JSON API（可选，见 README §8.3）。默认只监听容器内回环地址，
+# 因此现有 compose 只发布 5000/9100 时它从宿主机不可达；要启用必须同时：
+#   1) 在 .env 设置 RMS_ADMIN_LISTEN=0.0.0.0:9101 和 RMS_ADMIN_USERNAME/RMS_ADMIN_PASSWORD；
+#   2) 在 compose 增加宿主机回环端口映射 "127.0.0.1:9101:9101"（勿绑定到公网）。
+# 非回环监听缺少凭据时配置校验会拒绝启动。
+admin:
+  enabled: true
+  listen: "${RMS_ADMIN_LISTEN:-127.0.0.1:9101}"
+  username: "${RMS_ADMIN_USERNAME:-}"
+  password: "${RMS_ADMIN_PASSWORD:-}"
